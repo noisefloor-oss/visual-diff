@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpDir } from './helpers/tmp.mjs';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { PNG } from 'pngjs';
 
 import {
@@ -39,6 +40,7 @@ import { configHash, stateConfigHash } from '../src/config.mjs';
 import { init, layoutFor } from '../src/artifact-layout.mjs';
 import { createRecord, readRecord, writeRecord } from '../src/provenance.mjs';
 import { readCurrentRun } from '../src/run.mjs';
+import { regionContains } from '../src/masks.mjs';
 
 const WHITE = [255, 255, 255];
 const BLACK = [0, 0, 0];
@@ -269,6 +271,35 @@ describe('diffAttribution', () => {
     const a = diffAttribution(ref, cap, heatmap(w, h, [0]));
     assert.equal(a.dominantColorPair, null);
     assert.equal(a.distinctColorPairs > 10, true);
+  });
+
+  test('exact RGBA pairs preserve first-seen order when the top counts tie', () => {
+    const ref = PNG.sync.read(pngBuffer(5, 1, {
+      fill: [1, 2, 3, 4],
+      rects: [
+        [0, 0, 1, 1, [1, 2, 3, 4]],
+        [1, 0, 1, 1, [9, 10, 11, 12]],
+        [2, 0, 1, 1, [1, 2, 3, 4]],
+        [3, 0, 1, 1, [9, 10, 11, 12]],
+        [4, 0, 1, 1, [1, 2, 3, 4]],
+      ],
+    }));
+    const cap = PNG.sync.read(pngBuffer(5, 1, {
+      fill: [5, 6, 7, 8],
+      rects: [
+        [0, 0, 1, 1, [5, 6, 7, 8]],
+        [1, 0, 1, 1, [13, 14, 15, 16]],
+        [2, 0, 1, 1, [17, 18, 19, 20]],
+        [3, 0, 1, 1, [13, 14, 15, 16]],
+        [4, 0, 1, 1, [17, 18, 19, 20]],
+      ],
+    }));
+    assert.deepEqual(diffAttribution(ref, cap, heatmap(5, 1, [0])), {
+      rowBands: [{ y0: 0, y1: 1, share: 1 }],
+      dominantColorPair: { ref: '#090a0b0c', cap: '#0d0e0f10', share: 2 / 5 },
+      distinctColorPairs: 3,
+      attributedPixels: 5,
+    });
   });
 
   test('no differing pixels → null', () => {
@@ -732,6 +763,58 @@ describe('driven-only and skipped screens (FR-10/FR-37 runtime-conditional)', ()
 // automatic diagnostic region rollup (FR-20)
 // ===========================================================================
 
+function cropForRegion(img, rect) {
+  const data = Buffer.alloc(rect.width * rect.height * 4);
+  for (let y = 0; y < rect.height; y++) {
+    const start = ((rect.y + y) * img.width + rect.x) * 4;
+    img.data.copy(data, y * rect.width * 4, start, start + rect.width * 4);
+  }
+  return { width: rect.width, height: rect.height, data };
+}
+
+function referenceRegionRollup(ref, cap, options = PIXEL_OPTIONS, maskSet = {}) {
+  const w = Math.min(ref.width, cap.width);
+  const h = Math.min(ref.height, cap.height);
+  const { rows, cols } = bandRects(w, h);
+  const maskedCount = (rect) => {
+    let count = 0;
+    for (let y = 0; y < rect.height; y++) {
+      for (let x = 0; x < rect.width; x++) {
+        for (const mask of Object.values(maskSet)) {
+          if (
+            regionContains(mask.ref, rect.x + x, rect.y + y)
+            && regionContains(mask.cap, rect.x + x, rect.y + y)
+          ) {
+            count += 1;
+            break;
+          }
+        }
+      }
+    }
+    return count;
+  };
+  const score = (bands) => bands.map((b) => {
+    const d = pixelDiff(cropForRegion(ref, b), cropForRegion(cap, b), options);
+    const masked = maskedCount(b);
+    const denominator = Math.max(d.differing > 0 ? 1 : 0, d.denominator - masked);
+    return {
+      index: b.index,
+      rect: { x: b.x, y: b.y, width: b.width, height: b.height },
+      mismatch: denominator > 0 ? d.differing / denominator : 0,
+      differingPixels: d.differing,
+      totalPixels: denominator,
+    };
+  }).sort((a, b) => b.mismatch - a.mismatch || a.index - b.index).slice(0, REGION_TOP_N);
+  const rowScores = score(rows);
+  const colScores = score(cols);
+  return {
+    rows: rowScores,
+    cols: colScores,
+    maxRowMismatch: rowScores.length > 0 ? rowScores[0].mismatch : 0,
+    maxColMismatch: colScores.length > 0 ? colScores[0].mismatch : 0,
+  };
+}
+
 describe('regionRollup (FR-20 diagnostic)', () => {
   test('bandRects: exact division and remainder merged into the last band (no sliver denominators)', () => {
     const exact = bandRects(32, 32);
@@ -751,6 +834,77 @@ describe('regionRollup (FR-20 diagnostic)', () => {
     const tiny = bandRects(8, 6); // smaller than one band in both axes
     assert.deepEqual(tiny.rows, [{ index: 0, x: 0, y: 0, width: 8, height: 6 }]);
     assert.deepEqual(tiny.cols, [{ index: 0, x: 0, y: 0, width: 8, height: 6 }]);
+  });
+
+  test('matches the independent per-band implementation with masks, size mismatches, and custom colors', () => {
+    const SURFACE = [13, 16, 26];
+    const CARD = [25, 28, 38];
+    const ref = PNG.sync.read(pngBuffer(83, 70, {
+      fill: SURFACE,
+      rects: [[3, 5, 29, 22, CARD], [54, 38, 29, 32, [31, 34, 44]]],
+    }));
+    const cap = PNG.sync.read(pngBuffer(83, 70, {
+      fill: SURFACE,
+      rects: [[3, 5, 29, 22, CARD], [17, 19, 45, 31, BLACK]],
+    }));
+    const masks = {
+      first: {
+        ref: { x: 5, y: 7, width: 30, height: 28 },
+        cap: { x: 5, y: 7, width: 30, height: 28 },
+      },
+      overlap: {
+        ref: { x: 19, y: 0, width: 20, height: 50 },
+        cap: { x: 19, y: 0, width: 20, height: 50 },
+      },
+    };
+    assert.deepEqual(regionRollup(ref, cap, PIXEL_OPTIONS, masks), referenceRegionRollup(ref, cap, PIXEL_OPTIONS, masks));
+
+    const shortCap = PNG.sync.read(pngBuffer(75, 68, {
+      fill: SURFACE,
+      rects: [[3, 5, 29, 22, CARD], [17, 19, 45, 31, BLACK]],
+    }));
+    assert.deepEqual(regionRollup(ref, shortCap), referenceRegionRollup(ref, shortCap));
+
+    const custom = { ...PIXEL_OPTIONS, includeAA: true, aaColor: [255, 0, 0], diffColor: [0, 255, 0] };
+    assert.deepEqual(regionRollup(ref, cap, custom), referenceRegionRollup(ref, cap, custom));
+  });
+
+  test('preserves crop-local AA classification at row and column band edges', () => {
+    const gray = (value) => [value, value, value];
+    const ref = PNG.sync.read(pngBuffer(32, 32, {
+      fill: BLACK,
+      rects: [[0, 0, 32, 15, WHITE], [0, 15, 32, 1, gray(128)]],
+    }));
+    const cap = PNG.sync.read(pngBuffer(32, 32, {
+      fill: BLACK,
+      rects: [[0, 0, 32, 15, WHITE], [0, 15, 32, 1, gray(160)]],
+    }));
+    const rows = regionRollup(ref, cap);
+    assert.equal(rows.rows[0].differingPixels, 32);
+    assert.deepEqual(rows, referenceRegionRollup(ref, cap));
+
+    const refTransposed = PNG.sync.read(pngBuffer(32, 32, {
+      fill: BLACK,
+      rects: [[0, 0, 15, 32, WHITE], [15, 0, 1, 32, gray(128)]],
+    }));
+    const capTransposed = PNG.sync.read(pngBuffer(32, 32, {
+      fill: BLACK,
+      rects: [[0, 0, 15, 32, WHITE], [15, 0, 1, 32, gray(160)]],
+    }));
+    const cols = regionRollup(refTransposed, capTransposed);
+    assert.equal(cols.cols[0].differingPixels, 32);
+    assert.deepEqual(cols, referenceRegionRollup(refTransposed, capTransposed));
+  });
+
+  test('preserves crop-local checkerboard coordinates for differing alpha', () => {
+    const ref = PNG.sync.read(pngBuffer(32, 32, { fill: [0, 0, 0, 0] }));
+    const cap = PNG.sync.read(pngBuffer(32, 32, { fill: [0, 0, 0, 16] }));
+    const actual = regionRollup(ref, cap);
+    assert.deepEqual(actual.rows.map((b) => b.index), [0, 1]);
+    assert.deepEqual(actual.rows.map((b) => b.differingPixels), [254, 254]);
+    assert.deepEqual(actual.cols.map((b) => b.index), [0, 1]);
+    assert.deepEqual(actual.cols.map((b) => b.differingPixels), [254, 254]);
+    assert.deepEqual(actual, referenceRegionRollup(ref, cap));
   });
 
   test('a 16px band localizes: its row band is hot while the frame stays ~1%', () => {
@@ -788,6 +942,42 @@ describe('regionRollup (FR-20 diagnostic)', () => {
     assert.equal(rollup.maxColMismatch, 0);
     assert.equal(rollup.rows.length, 4);
     assert.deepEqual(rollup.rows.map((b) => b.index), [0, 1, 2, 3], 'all-zero ties resolve by index');
+  });
+
+  test('4K local timing: three runs stay identical to per-band scoring', {
+    skip: process.env.VD_REGION_TIMING === '1' ? false : 'set VD_REGION_TIMING=1 for the local 4K timing diagnostic',
+  }, (t) => {
+    const width = 3840;
+    const height = 2160;
+    const ref = { width, height, data: Buffer.alloc(width * height * 4) };
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        ref.data[i] = (x * 3 + y) & 255;
+        ref.data[i + 1] = (x + y * 5) & 255;
+        ref.data[i + 2] = (x * 7 + y * 11) & 255;
+        ref.data[i + 3] = 255;
+      }
+    }
+    const cap = { width, height, data: Buffer.from(ref.data) };
+    for (let y = 500; y < 532; y++) {
+      for (let x = 1000; x < 2000; x++) {
+        const i = (y * width + x) * 4;
+        cap.data[i] = 255 - cap.data[i];
+        cap.data[i + 1] = 255 - cap.data[i + 1];
+        cap.data[i + 2] = 255 - cap.data[i + 2];
+      }
+    }
+    const expected = referenceRegionRollup(ref, cap);
+    const timings = [];
+    for (let run = 0; run < 3; run++) {
+      const start = performance.now();
+      const actual = regionRollup(ref, cap);
+      timings.push(performance.now() - start);
+      assert.deepEqual(actual, expected, `run ${run + 1} changed the diagnostic result`);
+    }
+    const median = [...timings].sort((a, b) => a - b)[1];
+    t.diagnostic(`regionRollup 3840x2160 timings: ${timings.map((ms) => ms.toFixed(1)).join(', ')} ms; median ${median.toFixed(1)} ms`);
   });
 
   test('scoreState: regions ride along, additive, and never change the verdict', () => {

@@ -283,10 +283,29 @@ export function bandRects(width, height) {
   return { rows, cols };
 }
 
+function cropBandsForChangedEdges(bands, changes, coordinate, includeAA) {
+  const required = new Array(bands.length).fill(false);
+  if (includeAA) return required;
+  // Antialiasing inspects neighbors and their siblings. Four pixels on both
+  // sides conservatively covers that neighborhood at an internal crop edge.
+  for (let i = 1; i < bands.length; i++) {
+    const boundary = bands[i][coordinate];
+    for (let p = Math.max(0, boundary - 4); p < Math.min(changes.length, boundary + 4); p++) {
+      if (changes[p]) {
+        required[i - 1] = true;
+        required[i] = true;
+        break;
+      }
+    }
+  }
+  return required;
+}
+
 /**
  * FR-20: the automatic diagnostic rollup — full-width row bands and
  * full-height column bands of REGION_BAND_PX device pixels over the
- * pixelDiff shared region, each scored with the same machinery as the frame.
+ * pixelDiff shared region, counted from a shared heatmap with crop-local
+ * rescoring wherever band boundaries affect pixelmatch's classification.
  * Returns the REGION_TOP_N hottest bands per axis (mismatch descending,
  * ties by band index — deterministic) plus the per-axis maxima.
  *
@@ -301,26 +320,76 @@ export function regionRollup(ref, cap, options = PIXEL_OPTIONS, maskSet = {}) {
   const w = Math.min(ref.width, cap.width);
   const h = Math.min(ref.height, cap.height);
   const { rows, cols } = bandRects(w, h);
-  const score = (bands) =>
+  // Marker colors are internal, not presentation options: keeping mismatch
+  // red and AA yellow makes every heatmap pixel unambiguous to the scan.
+  const frame = pixelDiff(ref, cap, {
+    ...options,
+    aaColor: [255, 255, 0],
+    diffColor: [255, 0, 0],
+    diffColorAlt: [255, 0, 0],
+  });
+  const rowDiffs = new Array(rows.length).fill(0);
+  const colDiffs = new Array(cols.length).fill(0);
+  const changedRows = new Array(h).fill(false);
+  const changedCols = new Array(w).fill(false);
+  const refData = ref.data;
+  const capData = cap.data;
+  let hasAlpha = false;
+  for (let y = 0; y < h; y++) {
+    const row = Math.min(Math.floor(y / REGION_BAND_PX), rows.length - 1);
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const ri = (y * ref.width + x) * 4;
+      const ci = (y * cap.width + x) * 4;
+      if (!hasAlpha && (refData[ri + 3] !== 255 || capData[ci + 3] !== 255)) hasAlpha = true;
+      const mismatch = frame.data[i] === 255 && frame.data[i + 1] === 0 && frame.data[i + 2] === 0;
+      if (mismatch || refData[ri] !== capData[ci] || refData[ri + 1] !== capData[ci + 1]
+        || refData[ri + 2] !== capData[ci + 2] || refData[ri + 3] !== capData[ci + 3]) {
+        changedRows[y] = true;
+        changedCols[x] = true;
+      }
+      if (!mismatch) continue;
+      rowDiffs[row] += 1;
+      const col = Math.min(Math.floor(x / REGION_BAND_PX), cols.length - 1);
+      colDiffs[col] += 1;
+    }
+  }
+  const cropRows = cropBandsForChangedEdges(rows, changedRows, 'y', options.includeAA === true);
+  const cropCols = cropBandsForChangedEdges(cols, changedCols, 'x', options.includeAA === true);
+  if (hasAlpha) {
+    // Checkerboard blending uses crop-local offsets and strides. A shared
+    // heatmap cannot reproduce them, so alpha takes the exact per-band path.
+    cropRows.fill(true);
+    cropCols.fill(true);
+  }
+  const rescore = (bands, diffs, required) => {
+    for (let i = 0; i < bands.length; i++) {
+      if (!required[i]) continue;
+      const b = bands[i];
+      diffs[i] = pixelDiff(extractRegion(ref, b), extractRegion(cap, b), options).differing;
+    }
+  };
+  rescore(rows, rowDiffs, cropRows);
+  rescore(cols, colDiffs, cropCols);
+  const score = (bands, diffs) =>
     bands
-      .map((b) => {
-        const d = pixelDiff(extractRegion(ref, b), extractRegion(cap, b), options);
+      .map((b, i) => {
         // FR-36: masked pixels leave the band's denominator too — a masked
         // divergence must not dilute (or inflate) the band's percentage.
         const masked = maskedUnionCount(maskSet, b, ref, b, cap);
-        const denominator = Math.max(d.differing > 0 ? 1 : 0, d.denominator - masked);
+        const denominator = Math.max(diffs[i] > 0 ? 1 : 0, b.width * b.height - masked);
         return {
           index: b.index,
           rect: { x: b.x, y: b.y, width: b.width, height: b.height },
-          mismatch: denominator > 0 ? d.differing / denominator : 0,
-          differingPixels: d.differing,
+          mismatch: denominator > 0 ? diffs[i] / denominator : 0,
+          differingPixels: diffs[i],
           totalPixels: denominator,
         };
       })
       .sort((a, b) => b.mismatch - a.mismatch || a.index - b.index)
       .slice(0, REGION_TOP_N);
-  const rowScores = score(rows);
-  const colScores = score(cols);
+  const rowScores = score(rows, rowDiffs);
+  const colScores = score(cols, colDiffs);
   return {
     rows: rowScores,
     cols: colScores,
@@ -348,6 +417,10 @@ function hexColor(data, i) {
   const rgb = [data[i], data[i + 1], data[i + 2]].map((v) => v.toString(16).padStart(2, '0')).join('');
   const a = data[i + 3];
   return a === 255 ? `#${rgb}` : `#${rgb}${a.toString(16).padStart(2, '0')}`;
+}
+
+function rgbaKey(data, i) {
+  return ((data[i] << 24) | (data[i + 1] << 16) | (data[i + 2] << 8) | data[i + 3]) >>> 0;
 }
 
 /**
@@ -399,6 +472,9 @@ export function diffAttribution(refImg, capImg, frame) {
   if (w < 1 || h < 1) return null;
   const rowCounts = new Array(h).fill(0);
   const pairs = new Map();
+  const pairEntries = [];
+  const refData = refImg.data;
+  const capData = capImg.data;
   let total = 0;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
@@ -408,13 +484,20 @@ export function diffAttribution(refImg, capImg, frame) {
       rowCounts[y] += 1;
       const ri = (y * refImg.width + x) * 4;
       const ci = (y * capImg.width + x) * 4;
-      const key = `${refImg.data[ri]},${refImg.data[ri + 1]},${refImg.data[ri + 2]},${refImg.data[ri + 3]}→` +
-        `${capImg.data[ci]},${capImg.data[ci + 1]},${capImg.data[ci + 2]},${capImg.data[ci + 3]}`;
-      const entry = pairs.get(key);
+      const refKey = rgbaKey(refData, ri);
+      const capKey = rgbaKey(capData, ci);
+      let capPairs = pairs.get(refKey);
+      if (capPairs === undefined) {
+        capPairs = new Map();
+        pairs.set(refKey, capPairs);
+      }
+      const entry = capPairs.get(capKey);
       if (entry) {
         entry.count += 1;
       } else {
-        pairs.set(key, { count: 1, ri, ci });
+        const created = { count: 1, ri, ci };
+        capPairs.set(capKey, created);
+        pairEntries.push(created);
       }
     }
   }
@@ -437,7 +520,7 @@ export function diffAttribution(refImg, capImg, frame) {
     .map(({ y0, y1, count }) => ({ y0, y1, share: count / total }));
 
   let top = null;
-  for (const entry of pairs.values()) {
+  for (const entry of pairEntries) {
     if (!top || entry.count > top.count) top = entry;
   }
   const topShare = top.count / total;
@@ -452,7 +535,7 @@ export function diffAttribution(refImg, capImg, frame) {
   // has no pixel location, so it can be neither banded nor paired. Reporting
   // it keeps the shares auditable and gives the advisory floor the only
   // count that means "pixels this attribution actually explains".
-  return { rowBands, dominantColorPair, distinctColorPairs: pairs.size, attributedPixels: total };
+  return { rowBands, dominantColorPair, distinctColorPairs: pairEntries.length, attributedPixels: total };
 }
 
 // --- Masks (FR-36; anchored masks) -------------------------------------------
